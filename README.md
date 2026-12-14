@@ -36,7 +36,7 @@ CH32V307VCT6 ── USB HS (CDC / WinUSB Bulk)
 - 讀取 JEDEC ID（`0x9F`）與 SFDP（`0x5A`），自動判斷容量、頁大小、擦除區塊大小。
 - 支援 Read / Page Program / Sector Erase / Block Erase / Chip Erase / Verify。
 - 支援 3-byte 與 4-byte 定址（>16 MB 晶片）。
-- 支援 Standard SPI，第一版先求穩定；Quad SPI（IO2/IO3）預留硬體，韌體第二版再開。
+- 支援 Standard SPI 與 **Quad SPI（第一版就做）**，使用兩顆 SN74AVC4T774PWR 處理 CS/CLK/IO0–IO3。
 - 燒錄前自動備份、燒錄後自動驗證（CRC32 比對）。
 - 過電流保護：電流異常立即斷電並回報上位機。
 
@@ -85,7 +85,7 @@ CH32V307VCT6 ── USB HS (CDC / WinUSB Bulk)
 | 5 | 1.8V LDO | **XC6206P182MR（手上有）** | 1 | 1.8V Flash 供電 | SOT-23、1.8V、約 200–250 mA、無 EN 腳，必須配合負載開關控制通斷 |
 | 6 | 3.3V LDO（Flash 用） | ME6211C33 | 1 | 3.3V Flash 供電 | 與 MCU 電源分開，避免互相干擾 |
 | 7 | 負載開關 / 電源切換 | **TPS22918TDBVRQ1（手上有）** | 2 | 切換 1.8V / 3.3V 通路、斷電保護 | SOT-23-6、1–5.5V、2A、約 52 mΩ；QOD 快速放電正好用於電壓切換；需兩顆分別控制兩路電源 |
-| 8 | 電平轉換器 | **SN74AVC4T774PWR（手上有）** | 1（Quad 需 2） | 3.3V MCU ↔ 1.8V/3.3V Flash 訊號轉換 | TSSOP-16、4 通道、每通道獨立 DIR；剛好夠 CS/CLK/MOSI/MISO，WP/HOLD 先在 Flash 側上拉，Quad IO2/IO3 需第二顆 |
+| 8 | 電平轉換器 | **SN74AVC4T774PWR（手上有 1 顆，需再找 1 顆）** | 2 | 3.3V MCU ↔ 1.8V/3.3V Flash 訊號轉換 | TSSOP-16、4 通道、每通道獨立 DIR；兩顆共 8 通道，處理 CS/CLK/IO0/IO1/IO2/IO3，剩餘通道備用 |
 | 9 | 電流監測 | INA219 (I2C) 或取樣電阻 + ADC | 1 | 過流保護、辨識輔助 | INA219 精度好但成本高；取樣電阻便宜 |
 | 10 | Flash 插座 | SOIC-8 寬體彈跳座 / SOP8 座 | 1 | 放拆下的 Flash 晶片 | 另預留 WSON-8 焊盤與測試夾排針 |
 | 11 | 測試夾介面 | 2×4 排針 (2.54 mm) | 1 | 接 SOP8 測試夾線 | 線長建議 < 15 cm，訊號完整性 |
@@ -115,6 +115,30 @@ USB 5V ──► LDO 3.3V (MCU 用) ──► CH32V307、SN74AVC4T774 VCCA
               ├─► XC6206P182MR (1.8V) ──► TPS22918 #1 ──┐
               └─► 3.3V (Flash 用，可與 MCU 同源或獨立 LDO) ──► TPS22918 #2 ──┴─► Flash VCC、SN74AVC4T774 VCCB
 ```
+
+
+
+### Quad SPI 設計（第一版就做）
+
+已決定第一版就支援 Quad SPI，再找第二顆 SN74AVC4T774PWR。通道分配：
+
+| 轉換器 | 通道 | 訊號 | 方向 |
+|---|---|---|---|
+| U1 | A1/B1 | CS# | MCU → Flash（固定） |
+| U1 | A2/B2 | CLK | MCU → Flash（固定） |
+| U1 | A3/B3 | IO0 (DI) | 雙向，依階段切換 DIR |
+| U1 | A4/B4 | IO1 (DO) | 雙向，依階段切換 DIR |
+| U2 | A1/B1 | IO2 (WP#) | 雙向，依階段切換 DIR |
+| U2 | A2/B2 | IO3 (HOLD#) | 雙向，依階段切換 DIR |
+| U2 | A3/B3、A4/B4 | 備用 | 可留給第二顆 Flash 的 CS，或測試訊號 |
+
+重要限制與韌體作法：
+
+- **CH32V307 沒有硬體 QSPI 周邊**，只有標準 SPI。所以 Standard 模式用 SPI1 + DMA 跑高速，Quad 模式必須用 GPIO 軟體模擬（bit-bang）時鐘與四線資料。144 MHz 核心下 Quad 時鐘目標先抓 10–20 MHz，四線等效吞吐量仍可與 Standard 36 MHz 相當或更高，實際數字要實測。
+- IO2 / IO3 建議接 PA0 / PA1，與 SPI1 的 PA4–PA7 同屬 GPIOA，bit-bang 時一次讀 GPIOA 輸入暫存器再拆位元。位元不連續會有拆解成本，若實測速度不夠，第二版 PCB 再考慮把六條訊號搬到同一埠連續位元。
+- Quad 操作前必須先在 Standard 模式設定 Flash 的 QE（Quad Enable）位元，並處理 dummy cycles；不同廠商 QE 位置不同，靠晶片資料庫 / SFDP 判斷。
+- DIR 切換時機：指令/位址階段 IO0–IO3 為輸出（MCU → Flash），讀取資料階段切為輸入（Flash → MCU），切換必須在 CLK 邊緣之間完成，避免匯流排衝突。OE 在斷電與辨識電壓期間拉低（Hi-Z）。
+- 未設定 QE 前，IO2/IO3 是 WP# / HOLD#，必須保持高電平，韌體在 Standard 模式要主動驅動或上拉，不能浮接。
 
 
 ## 線路 / 接線規劃
@@ -186,13 +210,13 @@ USB 5V ──┬─► LDO 3.3V (MCU 用) ──► CH32V307 VDD、電平轉換�
 3. 電源切換與自動辨識 1.8V / 3.3V 實測（各找一顆已知晶片驗證）。
 4. 讀取 / 擦除 / 燒錄 / 驗證完整流程。
 5. 上位機軟體第一版。
-6. Quad SPI、速度優化、在線燒錄評估。
+6. Quad SPI 速度實測與優化、在線燒錄評估。
 
 ## 待討論的問題
 
 1. **USB 協定**：先做 CDC 虛擬串口（簡單、免驅動），還是直接做 WinUSB Bulk（快、但上位機要寫驅動綁定）？我傾向 CDC 先行、協定預留升級空間。
 2. **電源方案**：雙 LDO + 負載開關切換（簡單可靠），還是單顆可調 LDO + DAC 調壓（可支援 2.5V 等其他電壓、但複雜）？第一版我傾向雙 LDO。
-3. **電平轉換器**：已決定用手上的 SN74AVC4T774PWR（4 通道、獨立 DIR）。待確認：Quad SPI 是否第一版就加第二顆處理 IO2/IO3，還是先 Standard SPI？
+3. **電平轉換器 / Quad SPI**：已決定第一版就做 Quad SPI，用兩顆 SN74AVC4T774PWR（手上 1 顆、再找 1 顆）。待實測：CH32V307 無硬體 QSPI，GPIO bit-bang Quad 的實際速度。
 4. **Quad SPI**：第一版就支援，還是先 Standard SPI 求穩定、硬體預留 IO2/IO3？
 5. **插座形式**：SOIC-8 彈跳座、WSON-8、測試夾排針，哪些要上板？板子尺寸有沒有限制？
 6. **在線燒錄**：要不要支援測試夾夾主機板？這會影響電源設計（防倒灌）與上位機警告流程。
