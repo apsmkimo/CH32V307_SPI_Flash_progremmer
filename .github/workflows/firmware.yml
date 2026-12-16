@@ -13,15 +13,22 @@ on:
 
 jobs:
   build:
-    runs-: ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install RISC-V toolchain
+      - name: Install RISC-V toolchain (xPack)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-riscv64-unknown-elf
+          XPACK_VER=13.2.0-2
+          curl -fsSL -o riscv.tar.gz \
+            "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_VER}/xpack-riscv-none-elf-gcc-${XPACK_VER}-linux-x64.tar.gz"
+          mkdir -p "$HOME/riscv-toolchain"
+          tar -xzf riscv.tar.gz -C "$HOME/riscv-toolchain" --strip-components=1
+          echo "$HOME/riscv-toolchain/bin" >> "$GITHUB_PATH"
+
+      - name: Check toolchain
+        run: riscv-none-elf-gcc --version
 
       - name: Build firmware
         run: make -C firmware
