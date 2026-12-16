@@ -1,67 +1,41 @@
 #include <stdint.h>
 #include "board.h"
-
-/* CH32V307 register map (STM32F1-style APB peripherals) */
-#define RCC_BASE        0x40021000u
-#define RCC_APB2ENR     (*(volatile uint32_t *)(RCC_BASE + 0x18u))
-#define RCC_APB2ENR_IOPAEN (1u << 2)
-#define RCC_APB2ENR_USART1EN (1u << 14)
-
-#define GPIOA_BASE      0x40010800u
-#define GPIO_CRH(base)  (*(volatile uint32_t *)((base) + 0x04u))
-#define GPIO_CRL(base)  (*(volatile uint32_t *)((base) + 0x00u))
-#define GPIO_BSHR(base) (*(volatile uint32_t *)((base) + 0x10u))
-#define GPIO_BRR(base)  (*(volatile uint32_t *)((base) + 0x14u))
-
-#define USART1_BASE     0x40013800u
-#define USART_SR        (*(volatile uint32_t *)(USART1_BASE + 0x00u))
-#define USART_DR        (*(volatile uint32_t *)(USART1_BASE + 0x04u))
-#define USART_BRR       (*(volatile uint32_t *)(USART1_BASE + 0x08u))
-#define USART_CR1       (*(volatile uint32_t *)(USART1_BASE + 0x0Cu))
-
-static void delay(volatile uint32_t n) { while (n--) { __asm volatile ("nop"); } }
-
-static void led_init(void) {
-    RCC_APB2ENR |= LED_RCC_APB2EN;
-    if (LED_PIN < 8) {
-        uint32_t shift = LED_PIN * 4u;
-        GPIO_CRL(LED_GPIO_BASE) = (GPIO_CRL(LED_GPIO_BASE) & ~(0xFu << shift)) | (0x2u << shift);
-    } else {
-        uint32_t shift = (LED_PIN - 8u) * 4u;
-        GPIO_CRH(LED_GPIO_BASE) = (GPIO_CRH(LED_GPIO_BASE) & ~(0xFu << shift)) | (0x2u << shift);
-    }
+/* Bring-up v15 (hardware basis: v13 alternating PA15/PB4 confirmed
+ * 2026-12-16; v15 only lengthens the delay to ~1 s per phase).
+ *
+ * Lessons from bring-up debugging on the YD-CH32V307VCT6 + clone WCH-Link:
+ * - Delay is a register-only loop; main() makes no stack accesses.
+ *   Earlier builds that wrote the delay counter to the stack lit the
+ *   first LED and then stopped.
+ * - Linker RAM is 32K so the stack top (0x20008000) is valid under both
+ *   32K and 64K SRAM option-byte configurations.
+ * - Flashing recipe for this setup: do NOT use Erase All in
+ *   WCH-LinkUtility; MounRiver flashing + read-protect lock was the
+ *   user's verified path for execution. See docs/pinmap.md for pins. */
+#define RCC_APB2ENR (*(volatile uint32_t *)(0x40021000u + 0x18u))
+#define AFIO_PCFR1  (*(volatile uint32_t *)(0x40010000u + 0x04u))
+static inline void delay_reg(uint32_t n){
+    __asm volatile ("1: addi %0, %0, -1\n\tbnez %0, 1b" : "+r"(n));
 }
-static void led_set(int on) {
-    int level = LED_ACTIVE_LOW ? !on : on;
-    if (level) GPIO_BSHR(LED_GPIO_BASE) = (1u << LED_PIN);
-    else       GPIO_BRR(LED_GPIO_BASE)  = (1u << LED_PIN);
+static void pin_out(uint32_t base,int pin){
+    volatile uint32_t *cr=(volatile uint32_t*)(base+(pin<8?0:4));
+    int sh=(pin&7)*4; *cr=(*cr&~(0xFu<<sh))|(0x2u<<sh);
 }
-
-/* USART1 TX on PA9, 115200 8N1. Assumes default 8 MHz HSI clock;
- * adjust BRR when the clock tree is configured to 144 MHz. */
-static void uart_init(void) {
-    RCC_APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_USART1EN;
-    /* PA9: alternate-function push-pull, 50 MHz (0xB) */
-    GPIO_CRH(GPIOA_BASE) = (GPIO_CRH(GPIOA_BASE) & ~(0xFu << 4)) | (0xBu << 4);
-    USART_BRR = 8000000u / 115200u; /* ~69 */
-    USART_CR1 = (1u << 13) | (1u << 3); /* UE | TE */
+static void pin_set(uint32_t base,int pin,int v){
+    *(volatile uint32_t*)(base+(v?0x10u:0x14u))=(1u<<pin);
 }
-static void uart_putc(char c) {
-    while (!(USART_SR & (1u << 7))) { } /* TXE */
-    USART_DR = (uint32_t)(uint8_t)c;
-}
-static void uart_puts(const char *s) { while (*s) { if (*s == '\n') uart_putc('\r'); uart_putc(*s++); } }
-
-int main(void) {
-    led_init();
-    uart_init();
-    uart_puts("CH32V307 SPI Flash Programmer - bring-up firmware\n");
-    uart_puts("Stage 1: LED blink + UART log. If you can read this, the board is alive.\n");
-    uint32_t count = 0;
-    for (;;) {
-        led_set(1); delay(400000);
-        led_set(0); delay(400000);
-        if ((++count % 10u) == 0u) uart_puts("alive\n");
+int main(void){
+    RCC_APB2ENR |= 0x1u|(1u<<2)|(1u<<3); /* AFIO + GPIOA + GPIOB */
+    AFIO_PCFR1=(AFIO_PCFR1&0xF0FFFFFFu)|0x02000000u; /* JTAG off, SWD on */
+    pin_out(LED_RED_PORT,LED_RED_PIN);
+    pin_out(LED_BLUE_PORT,LED_BLUE_PIN);
+    for(;;){
+        pin_set(LED_RED_PORT,LED_RED_PIN,1);
+        pin_set(LED_BLUE_PORT,LED_BLUE_PIN,0);
+        delay_reg(4000000u); /* ~1 s at default 8 MHz HSI */
+        pin_set(LED_RED_PORT,LED_RED_PIN,0);
+        pin_set(LED_BLUE_PORT,LED_BLUE_PIN,1);
+        delay_reg(4000000u);
     }
     return 0;
 }

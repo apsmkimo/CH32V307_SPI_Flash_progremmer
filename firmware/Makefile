@@ -1,4 +1,8 @@
-CROSS_COMPILE ?= riscv64-unknown-elf-
+# Auto-detect toolchain: CI installs xPack riscv-none-elf-gcc,
+# apt provides riscv64-unknown-elf-gcc. Explicit CROSS_COMPILE= wins.
+ifeq ($(origin CROSS_COMPILE),undefined)
+CROSS_COMPILE := $(shell command -v riscv-none-elf-gcc >/dev/null 2>&1 && echo riscv-none-elf- || echo riscv64-unknown-elf-)
+endif
 CC      := $(CROSS_COMPILE)gcc
 OBJCOPY := $(CROSS_COMPILE)objcopy
 SIZE    := $(CROSS_COMPILE)size
