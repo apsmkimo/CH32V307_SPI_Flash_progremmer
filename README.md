@@ -23,7 +23,7 @@ DIY USB SPI Flash 燒錄器，使用 **CH32V307VCT6** 自行開發韌體，連�
 CH32V307VCT6 ── USB HS (CDC / WinUSB Bulk)
     │
     ├─ SPI1 + DMA ──► 電平轉換器 ──► SPI Flash 插座 / 測試夾介面
-    │                  (VCCA = Flash VCC, VCCB = 3.3V)
+    │                  (VCCA = MCU 側 3.3V, VCCB = Flash VCC)
     ├─ GPIO ──► 可切換電源 (1.8V / 3.3V, 限流 + 電流監測) ──► Flash VCC
     ├─ ADC / I2C ──► 電流與電壓監測
     └─ GPIO ──► 狀態 LED、按鍵、蜂鳴器 (選配)
@@ -111,13 +111,13 @@ Flash.rom      使用者拖入的燒錄檔案（檔名固定，大小寫不拘�
 
 規劃的辨識流程：
 
-1. **預設斷電**：Flash VCC 關閉，電平轉換器 OE 拉低（Hi-Z），所有訊號不驅動。
-2. **先給 1.8V**：開啟 1.8V 電源，限流約 50–100 mA，等待電源穩定。
+1. **預設斷電**：Flash VCC 關閉，電平轉換器 OE 拉高（Hi-Z，OE 為 active-low），所有訊號不驅動；OE 建議用電阻上拉到 VCCA（MCU 側 3.3V），MCU 未啟動時也保持 Hi-Z。
+2. **先給 1.8V**：開啟 1.8V 電源，限流約 50–100 mA，等待 Flash VCC 與 VCCB 穩定後，才把 OE 拉低啟用電平轉換器。
 3. **低速試讀**：SPI 降到約 1 MHz，讀 JEDEC ID（`0x9F`）與 SFDP（`0x5A`）。
    - 讀到有效 ID，且查表屬於 1.8V 家族 → 確認是 1.8V，保持供電，進入正常操作。
    - 讀到 `FF FF FF` 或 `00 00 00`（無回應）→ 可能是 3.3V 晶片在 1.8V 下無法工作，進下一步。
    - 電流異常（過流）→ 立即斷電，報錯，不再嘗試更高電壓。
-4. **切換到 3.3V 再試**：先斷電並放電，確認 VCC 降到接近 0V 後，再切換 3.3V 供電，同樣限流、低速讀 JEDEC ID。
+4. **切換到 3.3V 再試**：先把 OE 拉高（Hi-Z）、斷電並放電，確認 VCC 降到接近 0V 後，再切換 3.3V 供電，穩定後才把 OE 拉低，同樣限流、低速讀 JEDEC ID。
    - 讀到有效 ID → 確認是 3.3V 晶片。
    - 仍無回應 → 判定無晶片 / 接觸不良 / 晶片損壞，斷電並回報。
 5. **鎖定電壓**：辨識完成後鎖定該電壓，整個燒錄過程不再切換；上位機顯示辨識結果與 JEDEC ID，讓使用者確認後才允許擦除/燒錄。
@@ -136,7 +136,7 @@ Flash.rom      使用者拖入的燒錄檔案（檔名固定，大小寫不拘�
 注意事項：
 
 - 有些 3.3V 晶片在 1.8V 下可能「半工作」、回傳錯誤 ID，所以 ID 必須查表驗證，不能只看有沒有回應。
-- 電平轉換器的低壓側電源（VCCA）必須跟著 Flash VCC 一起切換，否則邏輯電平還是錯的。
+- 電平轉換器的 Flash 側電源（VCCB）必須跟著 Flash VCC 一起切換；VCCA 固定接 MCU 側 3.3V，因為 DIR / OE 的邏輯電平參考 VCCA。
 - **在線燒錄（ISP / 測試夾夾主機板上的晶片）風險更高**：燒錄器供電可能倒灌進主機板，喚醒其他晶片造成衝突。第一版建議先以「晶片拆下放插座」為主，在線燒錄列為進階功能，並在上位機加警告。
 
 ## BOM 表（初步選型，待確認）
@@ -202,7 +202,7 @@ USB 5V ──► LDO 3.3V (MCU 用) ──► CH32V307、SN74AVC4T774 VCCA
 - **CH32V307 沒有硬體 QSPI 周邊**，只有標準 SPI。所以 Standard 模式用 SPI1 + DMA 跑高速，Quad 模式必須用 GPIO 軟體模擬（bit-bang）時鐘與四線資料。144 MHz 核心下 Quad 時鐘目標先抓 10–20 MHz，四線等效吞吐量仍可與 Standard 36 MHz 相當或更高，實際數字要實測。
 - IO2 / IO3 建議接 PA0 / PA1，與 SPI1 的 PA4–PA7 同屬 GPIOA，bit-bang 時一次讀 GPIOA 輸入暫存器再拆位元。位元不連續會有拆解成本，若實測速度不夠，第二版 PCB 再考慮把六條訊號搬到同一埠連續位元。
 - Quad 操作前必須先在 Standard 模式設定 Flash 的 QE（Quad Enable）位元，並處理 dummy cycles；不同廠商 QE 位置不同，靠晶片資料庫 / SFDP 判斷。
-- DIR 切換時機：指令/位址階段 IO0–IO3 為輸出（MCU → Flash），讀取資料階段切為輸入（Flash → MCU），切換必須在 CLK 邊緣之間完成，避免匯流排衝突。OE 在斷電與辨識電壓期間拉低（Hi-Z）。
+- DIR 切換時機：指令/位址階段 IO0–IO3 為輸出（MCU → Flash），讀取資料階段切為輸入（Flash → MCU），切換必須在 CLK 邊緣之間完成，避免匯流排衝突。OE 為 active-low：拉高 = Hi-Z（斷電、切換電壓、電源未穩定時），拉低 = 啟用（辨識讀 JEDEC ID 與正常操作時）。
 - 未設定 QE 前，IO2/IO3 是 WP# / HOLD#，必須保持高電平，韌體在 Standard 模式要主動驅動或上拉，不能浮接。
 
 
@@ -220,7 +220,7 @@ USB 5V ──► LDO 3.3V (MCU 用) ──► CH32V307、SN74AVC4T774 VCCA
 | SPI1 MOSI | PA7 | 經電平轉換接 Flash DI (IO0) |
 | WP# 控制 | PB0（暫定） | 第一版不經轉換器，Flash 側上拉；Quad 版再控制 |
 | HOLD# 控制 | PB1（暫定） | 第一版不經轉換器，Flash 側上拉；Quad 版再控制 |
-| 電平轉換 OE | PB10（暫定） | 拉低 = Hi-Z，辨識/斷電時關閉 |
+| 電平轉換 OE | PB10（暫定） | 拉高 = Hi-Z（active-low），斷電/切換電壓時關閉；辨識讀 ID 時拉低啟用 |
 | 1.8V 電源 EN | PB11（暫定） | 控制 1.8V 通路 |
 | 3.3V 電源 EN | PB12（暫定） | 控制 3.3V 通路，與 1.8V 互鎖 |
 | 電流監測 I2C | PB8 / PB9（暫定） | 接 INA219 SCL/SDA，或改用 ADC 取樣 |
@@ -232,28 +232,28 @@ USB 5V ──► LDO 3.3V (MCU 用) ──► CH32V307、SN74AVC4T774 VCCA
 
 | Flash 腳位 | 名稱 | 接到 |
 |---|---|---|
-| 1 | CS# | 電平轉換器 A 側 ← PA4 |
-| 2 | DO / IO1 | 電平轉換器 A 側 → PA6 |
-| 3 | WP# / IO2 | 電平轉換器 A 側 ← PB0，10 kΩ 上拉至 Flash VCC |
+| 1 | CS# | 電平轉換器 B 側（A 側接 PA4） |
+| 2 | DO / IO1 | 電平轉換器 B 側（A 側接 PA6） |
+| 3 | WP# / IO2 | 電平轉換器 B 側（A 側接 PB0），10 kΩ 上拉至 Flash VCC |
 | 4 | GND | 地 |
-| 5 | DI / IO0 | 電平轉換器 A 側 ← PA7 |
-| 6 | CLK | 電平轉換器 A 側 ← PA5 |
-| 7 | HOLD# / IO3 | 電平轉換器 A 側 ← PB1，10 kΩ 上拉至 Flash VCC |
+| 5 | DI / IO0 | 電平轉換器 B 側（A 側接 PA7） |
+| 6 | CLK | 電平轉換器 B 側（A 側接 PA5） |
+| 7 | HOLD# / IO3 | 電平轉換器 B 側（A 側接 PB1），10 kΩ 上拉至 Flash VCC |
 | 8 | VCC | 可切換電源輸出（1.8V / 3.3V），就近 0.1 µF + 10 µF 去耦 |
 
 ### 電源與電平轉換接法
 
 ```text
-USB 5V ──┬─► LDO 3.3V (MCU 用) ──► CH32V307 VDD、電平轉換器 VCCB
+USB 5V ──┬─► LDO 3.3V (MCU 用) ──► CH32V307 VDD、電平轉換器 VCCA（A 側 = MCU 側）
          ├─► LDO 1.8V ──► 負載開關 A ──┐
-         └─► LDO 3.3V (Flash 用) ──► 負載開關 B ──┴─► Flash VCC、電平轉換器 VCCA
+         └─► LDO 3.3V (Flash 用) ──► 負載開關 B ──┴─► Flash VCC、電平轉換器 VCCB（B 側 = Flash 側）
                                                       │
                                               電流監測 (INA219 / 取樣電阻)
 ```
 
 - 負載開關 A、B **互鎖**：韌體與硬體（或至少韌體）保證不會同時導通，切換時先全關、放電、再開另一路。
-- 電平轉換器 VCCA 跟 Flash VCC 同步切換；VCCB 固定 3.3V。
-- 辨識與斷電狀態下 OE 拉低，訊號 Hi-Z，避免 MCU 的 3.3V 訊號灌進未供電或 1.8V 的晶片。
+- 電平轉換器 VCCB 跟 Flash VCC 同步切換（1.8V / 3.3V）；VCCA 固定接 MCU 側 3.3V，DIR / OE 由 MCU 3.3V GPIO 直接控制。
+- 斷電與切換電壓時 OE 拉高，訊號 Hi-Z，避免 MCU 的 3.3V 訊號灌進未供電或 1.8V 的晶片；電源穩定後 OE 拉低啟用，才能在辨識時讀 JEDEC ID。
 
 ## 韌體規劃
 
