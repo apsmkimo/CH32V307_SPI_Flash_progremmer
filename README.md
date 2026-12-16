@@ -2,7 +2,26 @@
 
 DIY USB SPI Flash 燒錄器，使用 **CH32V307VCT6** 自行開發韌體，連接電腦後可讀取、擦除、燒錄與驗證 SPI NOR Flash，並**自動辨識 1.8V / 3.3V 晶片**，自動切換供電與邏輯電平，避免把 1.8V 晶片接上 3.3V 燒壞。
 
-> ⚠️ 狀態：設計概念階段。硬體、韌體與上位機協定都還在規劃與驗證中，尚未實測。接線與零件選型請在打板前對照 CH32V307 官方 datasheet / reference manual 再確認一次，尤其是 USB HS、SPI 與電源腳位。
+> ⚠️ 狀態：主板（YD-CH32V307VCT6）已實測可執行韌體，GitHub CI 可產出韌體 artifact。接線與零件選型請在打板前對照 CH32V307 官方 datasheet / reference manual 再確認一次，尤其是 USB HS、SPI 與電源腳位。
+
+## 開發階段規劃（2026-12-16 調整）
+
+先把燒錄功能本身驗證通，再疊加額外電路，問題比較好定位。
+
+### 第一階段：只燒 3.3V SPI Flash，無額外電路
+
+- 不加電平轉換、不加電壓切換，SPI1 直接接 3.3V Flash 測試：
+  PA4=CS、PA5=CLK、PA6=MISO、PA7=MOSI，WP# 與 HOLD# 拉高接 3.3V，
+  Flash VCC 接板子 3.3V，GND 共地。
+- 也可先用 YD 板板載的 32Mbit SPI NOR 驗證，確認其接腳後直接讀 JEDEC ID。
+- 韌體目標依序：USB CDC 枚舉與 echo → 讀 JEDEC ID（`0x9F`）→ 讀取 →
+  擦除 → 寫入 → 校驗，先用 CDC 下指令與看結果，通了再做 MSC 拖放燒錄。
+- 第一階段用 Standard SPI；Quad SPI 擱置到第二階段。
+
+### 第二階段：加額外電路（1.8V / 自動辨識 / Quad）
+
+- 加入 SN74AVC4T774PWR 電平轉換 ×2、TPS22918 電壓切換、XC6206P182MR 1.8V LDO。
+- 支援 1.8V Flash、自動電壓辨識（見下方章節）與 Quad SPI。
 
 ## 設計概念
 
