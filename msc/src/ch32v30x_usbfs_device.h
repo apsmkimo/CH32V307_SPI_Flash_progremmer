@@ -23,7 +23,6 @@ extern "C" {
 #include "string.h"
 #include "usb_desc.h"
 #include "ch32v30x_usb.h"
-#include "msc.h"
 
 /******************************************************************************/
 /* Global Define */
@@ -86,7 +85,6 @@ extern __attribute__ ((aligned(4))) uint8_t USBFS_EP0_Buf[ ];
 extern __attribute__ ((aligned(4))) uint8_t USBFS_EP1_Buf[ ];
 extern __attribute__ ((aligned(4))) uint8_t USBFS_EP2_Buf[ ];
 extern __attribute__ ((aligned(4))) uint8_t USBFS_EP3_Buf[ ];
-extern __attribute__ ((aligned(4))) uint8_t USBFS_EP5_Buf[ ]; /* EP4 buf = msc_out_buf */
 /* USB IN Endpoint Busy Flag */
 extern volatile uint8_t  USBFS_Endp_Busy[ ];
 

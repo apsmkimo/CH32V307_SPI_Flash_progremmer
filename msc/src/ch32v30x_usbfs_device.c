@@ -35,8 +35,6 @@ __attribute__ ((aligned(4))) uint8_t USBFS_EP0_Buf[ DEF_USBD_UEP0_SIZE ];
 __attribute__ ((aligned(4))) uint8_t USBFS_EP1_Buf[ DEF_USBD_ENDP1_SIZE ];
 __attribute__ ((aligned(4))) uint8_t USBFS_EP2_Buf[ DEF_USBD_ENDP2_SIZE ];
 __attribute__ ((aligned(4))) uint8_t USBFS_EP3_Buf[ DEF_USBD_ENDP3_SIZE ];
-__attribute__ ((aligned(4))) uint8_t USBFS_EP5_Buf[ DEF_USBD_ENDP5_SIZE ]; /* MSC IN */
-static const uint8_t msc_max_lun = 0; /* Get Max LUN reply */
 
 /* USB IN Endpoint Busy Flag */
 volatile uint8_t  USBFS_Endp_Busy[ DEF_UEP_NUM ];
@@ -96,30 +94,24 @@ void USBFS_RCC_Init(void)
 void USBFS_Device_Endp_Init( void )
 {
 
-    USBFSD->UEP4_1_MOD = USBFS_UEP1_TX_EN|USBFS_UEP4_RX_EN;
+    USBFSD->UEP4_1_MOD = USBFS_UEP1_TX_EN; /* v3: no FS MSC */
     USBFSD->UEP2_3_MOD = USBFS_UEP2_RX_EN|USBFS_UEP3_TX_EN;
-    USBFSD->UEP5_6_MOD = USBFS_UEP5_TX_EN;
 
     USBFSD->UEP0_DMA = (uint32_t)USBFS_EP0_Buf;
 
     USBFSD->UEP1_DMA = (uint32_t)USBFS_EP1_Buf;
     USBFSD->UEP2_DMA = (uint32_t)cdc_ep2_buf;
     USBFSD->UEP3_DMA = (uint32_t)USBFS_EP3_Buf;
-    USBFSD->UEP4_DMA = (uint32_t)msc_out_buf;
-    USBFSD->UEP5_DMA = (uint32_t)USBFS_EP5_Buf;
 
     USBFSD->UEP0_RX_CTRL = USBFS_UEP_R_RES_ACK;
     USBFSD->UEP2_RX_CTRL = USBFS_UEP_R_RES_ACK;
-    USBFSD->UEP4_RX_CTRL = USBFS_UEP_R_RES_ACK;
 
     USBFSD->UEP1_TX_LEN = 0;
     USBFSD->UEP3_TX_LEN = 0;
-    USBFSD->UEP5_TX_LEN = 0;
 
     USBFSD->UEP0_TX_CTRL = USBFS_UEP_T_RES_NAK;
     USBFSD->UEP1_TX_CTRL = USBFS_UEP_T_RES_NAK;
     USBFSD->UEP3_TX_CTRL = USBFS_UEP_T_RES_NAK;
-    USBFSD->UEP5_TX_CTRL = USBFS_UEP_T_RES_NAK;
 
     /* Clear End-points Busy Status */
     for(uint8_t i=0; i<DEF_UEP_NUM; i++ )
@@ -400,8 +392,7 @@ void USBFS_IRQHandler( void )
                         /* NAK until msc_poll consumes the packet;
                          * toggle bit above is for the next packet */
                         USBFSD->UEP4_RX_CTRL = (USBFSD->UEP4_RX_CTRL & ~USBFS_UEP_R_RES_MASK) | USBFS_UEP_R_RES_NAK;
-                        msc_out_len = (uint8_t)USBFSD->RX_LEN;
-                        msc_out_ready = 1;
+                        /* EP4 disabled in v3 (CDC only) */
                         break;
 
                     default:
@@ -447,14 +438,8 @@ void USBFS_IRQHandler( void )
                             case CDC_SEND_BREAK:
                                 break;
 
-                            case 0xFE: /* MSC Get Max LUN */
-                                pUSBFS_Descr = &msc_max_lun;
-                                len = 1;
-                                break;
-
-                            case 0xFF: /* MSC Bulk-Only Reset */
-                                msc_bot_reset();
-                                break;
+                            /* v3: MSC class requests belong to
+                             * the USBHS port, not FS CDC. */
 
                             default:
                                 errflag = 0xff;
@@ -566,7 +551,6 @@ void USBFS_IRQHandler( void )
                             /* SetConfiguration resets endpoint
                              * toggles to DATA0 (USB spec) */
                             USBFS_Device_Endp_Init( );
-                            msc_on_bus_reset();
                             break;
 
                         /* Clear or disable one usb feature */
@@ -608,15 +592,11 @@ void USBFS_IRQHandler( void )
 
                                         case ( DEF_UEP_OUT | DEF_UEP4 ):
                                             /* MSC OUT: ACK, toggle=DATA0 */
-                                            USBFSD->UEP4_RX_CTRL = USBFS_UEP_R_RES_ACK;
-                                            msc_on_clear_halt(DEF_UEP_OUT | DEF_UEP4);
-                                            break;
+                                                                                    break;
 
                                         case ( DEF_UEP_IN | DEF_UEP5 ):
                                             /* MSC IN: NAK, toggle=DATA0 */
-                                            USBFSD->UEP5_TX_CTRL = USBFS_UEP_T_RES_NAK;
-                                            USBFS_Endp_Busy[ DEF_UEP5 ] = 0;
-                                            msc_on_clear_halt(DEF_UEP_IN | DEF_UEP5);
+                                                                                    USBFS_Endp_Busy[ DEF_UEP5 ] = 0;
                                             break;
 
                                         default:
@@ -841,7 +821,7 @@ void USBFS_IRQHandler( void )
 
         USBFSD->DEV_ADDR = 0;
         USBFS_Device_Endp_Init( );
-        msc_on_bus_reset();
+        /* FS reset must not disturb an HS MSC transfer */
         cdc_dtr = 0;
         USBFSD->INT_FG = USBFS_UIF_BUS_RST;
     }

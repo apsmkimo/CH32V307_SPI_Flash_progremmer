@@ -25,7 +25,7 @@ const uint8_t  MyDevDescr[] =
     0x01,       // bDeviceProtocol (IAD)
     DEF_USBD_UEP0_SIZE,   // bMaxPacketSize0 64
     (uint8_t)DEF_USB_VID, (uint8_t)(DEF_USB_VID >> 8),  // idVendor 0x1A86
-    (uint8_t)DEF_USB_PID, (uint8_t)(DEF_USB_PID >> 8),  // idProduct 0xFE0D
+    (uint8_t)DEF_USB_PID, (uint8_t)(DEF_USB_PID >> 8),  // idProduct 0xFE0F
     DEF_IC_PRG_VER, 0x00, // bcdDevice
     0x01,       // iManufacturer (String Index)
     0x02,       // iProduct (String Index)
@@ -33,50 +33,24 @@ const uint8_t  MyDevDescr[] =
     0x01,       // bNumConfigurations 1
 };
 
-/* Configuration Descriptor: 106 bytes total.
+/* Configuration Descriptor: 75 bytes, CDC only (v3: MSC
+ * moved to the USBHS port; FS port is log/control only so
+ * plugging both ports does not create two drives).
  *   9 config + 8 IAD(CDC) + 9 iface0 + 19 CDC functional
- *   + 7 EP1 + 9 iface1 + 7 EP2 + 7 EP3
- *   + 8 IAD(MSC) + 9 iface2 + 7 EP4 + 7 EP5 = 106 (0x6A) */
+ *   + 7 EP1 + 9 iface1 + 7 EP2 + 7 EP3 = 75 (0x4B) */
 const uint8_t  MyCfgDescr[] =
 {
-    /* Configure descriptor: wTotalLength 0x006A, 3 interfaces */
-    0x09, 0x02, 0x6A, 0x00, 0x03, 0x01, 0x00, 0x80, 0x32,
-
-    /* IAD: CDC function, interfaces 0-1 */
+    0x09, 0x02, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32,
     0x08, 0x0B, 0x00, 0x02, 0x02, 0x02, 0x01, 0x00,
-
-    /* Interface 0 (CDC control) descriptor */
     0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x02, 0x01,  0x00,
-
-    /* Functional Descriptors */
     0x05, 0x24, 0x00, 0x10, 0x01,
     0x05, 0x24, 0x01, 0x00, 0x01,
     0x04, 0x24, 0x02, 0x02,
     0x05, 0x24, 0x06, 0x00, 0x01,
-
-    /* Interrupt endpoint descriptor (EP1 IN) */
     0x07, 0x05, 0x81, 0x03, (uint8_t)DEF_USBD_ENDP1_SIZE, (uint8_t)( DEF_USBD_ENDP1_SIZE >> 8 ), 0x01,
-
-    /* Interface 1 (CDC data) descriptor */
-    0x09, 0x04, 0x01, 0x00, 0x02, 0x0A, 0x00, 0x00, 0x00,
-
-    /* Endpoint descriptor (EP2 OUT bulk) */
+    0x09, 0x04, 0x01, 0x00, 0x02, 0x0A, 0x00, 0x00,  0x00,
     0x07, 0x05, 0x02, 0x02, (uint8_t)DEF_USBD_ENDP2_SIZE, (uint8_t)( DEF_USBD_ENDP2_SIZE >> 8 ), 0x00,
-
-    /* Endpoint descriptor (EP3 IN bulk) */
     0x07, 0x05, 0x83, 0x02, (uint8_t)DEF_USBD_ENDP3_SIZE, (uint8_t)( DEF_USBD_ENDP3_SIZE >> 8 ), 0x00,
-
-    /* IAD: MSC function, interface 2 */
-    0x08, 0x0B, 0x02, 0x01, 0x08, 0x06, 0x50, 0x00,
-
-    /* Interface 2 (MSC: class 08, subclass 06 SCSI, proto 50 BOT) */
-    0x09, 0x04, 0x02, 0x00, 0x02, 0x08, 0x06, 0x50, 0x00,
-
-    /* Endpoint descriptor (EP4 OUT bulk, CBW/WRITE data) */
-    0x07, 0x05, 0x04, 0x02, (uint8_t)DEF_USBD_ENDP4_SIZE, (uint8_t)( DEF_USBD_ENDP4_SIZE >> 8 ), 0x00,
-
-    /* Endpoint descriptor (EP5 IN bulk, READ data/CSW) */
-    0x07, 0x05, 0x85, 0x02, (uint8_t)DEF_USBD_ENDP5_SIZE, (uint8_t)( DEF_USBD_ENDP5_SIZE >> 8 ), 0x00,
 };
 
 /* Language Descriptor */

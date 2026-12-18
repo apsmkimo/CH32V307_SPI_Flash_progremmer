@@ -1,13 +1,13 @@
-# CH32V307 USBFS composite CDC+MSC (streaming v2.1) - clang/lld locally, GCC auto-detect for CI
-TARGET := ch32v307-msc-v21
+# CH32V307 v3.17: USBHS composite MSC+CDC single cable - clang/lld locally, GCC auto-detect for CI
+TARGET := ch32v307-msc-v317
 BUILD  := build
-SRCS := src/main.c src/msc.c src/ch32v30x_usbfs_device.c src/usb_desc.c \
+SRCS := src/main.c src/msc.c src/usbhs_device.c src/usbhs_desc.c \
         vendor/src/system_ch32v30x.c vendor/src/ch32v30x_rcc.c \
         vendor/src/ch32v30x_gpio.c vendor/src/ch32v30x_misc.c
 OBJS := $(SRCS:%.c=$(BUILD)/%.o) $(BUILD)/src/startup.o
 INCS := -Isrc -Ivendor/inc
 ARCH := -march=rv32imac -mabi=ilp32
-CFLAGS := $(ARCH) -Os -Wall -Wextra -ffreestanding -fno-builtin \
+CFLAGS := $(ARCH) -Os -Wall -Wextra -ffreestanding -fno-builtin -DMSC_TRANSPORT_HS \
           -ffunction-sections -fdata-sections $(INCS)
 
 ifneq ($(shell command -v riscv-none-elf-gcc 2>/dev/null),)

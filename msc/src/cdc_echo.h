@@ -9,6 +9,8 @@ extern volatile uint8_t  cdc_rx_buf[CDC_ECHO_PACKETS][CDC_ECHO_PKT_LEN];
 extern volatile uint8_t  cdc_rx_len[CDC_ECHO_PACKETS];
 extern volatile uint8_t  cdc_rx_head; /* ISR writes */
 extern volatile uint8_t  cdc_rx_tail; /* main reads */
+extern volatile uint8_t  cdc_rx_epoch;     /* bumped on bus
+                                            * reset/config */
 extern volatile uint8_t  cdc_dtr;          /* host DTR state */
 extern volatile uint8_t  cdc_banner_req;   /* set on DTR assert */
 void Delay_Us(uint32_t n);

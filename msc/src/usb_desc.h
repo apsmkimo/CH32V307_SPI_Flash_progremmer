@@ -21,7 +21,7 @@
 #define DEF_FILE_VERSION             0x01
 /* usb device info define  */
 #define DEF_USB_VID                  0x1A86
-#define DEF_USB_PID                  0xFE0D /* composite CDC+MSC (CDC-only v3 was FE0C) */
+#define DEF_USB_PID                  0xFE0F /* v3 FS CDC-only (MSC moved to USBHS FE0E) */
 /* USB device descriptor, device serial number(bcdDevice) */
 #define DEF_IC_PRG_VER               DEF_FILE_VERSION
 

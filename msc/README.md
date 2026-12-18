@@ -1,4 +1,6 @@
-# CH32V307 MSC 拖放燒錄 v2.1（streaming 直寫，CDC+MSC composite）
+# CH32V307 MSC 拖放燒錄 v3 SPEED（USBHS composite MSC+CDC 單線）
+
+v3 三項提速（不改硬體）：USBHS 高速口 composite MSC+CDC 單線（512B packet，FS 口不用）、64KB block erase BE4B（大檔；小檔仍 4KB）、SPI 速度協商 48/24/12/6MHz（v3.3：8/8 JEDEC ID 穩定才採用、燒前再驗、降速重試，6MHz 為 proven 下限）+FASTREAD4B+WIP 20µs 輪詢+FF page 跳過+CRC 查表。64MB 預估 6–7 分鐘（擦除 typ 主導）。v3.5 加 EP1 OUT 8KB SW ring（16×512B，ISR 入 ring 立刻 re-ACK、滿才 NAK），USB 接收與 erase/program 重疊；不用 HW double buffer 的理由見 src/out_ring.h。v3.7 加 CONFIG.INI（verify on/off、spi_speed 上限、offset 燒錄起始位址；存 MCU flash 最後 4KB 頁，CDC c/C 顯示/重置）。v3.11 修 `m` 顯示開機快取 FF：按 `m` 即時重讀 JEDEC（等 WIP、3 次重試、8/8 穩定才採用）並同步 ID/容量，開機也加長上電等待與協商重試。v3.12 修 CRC 重寫表溢位：128 筆 delta 表改 O(1) 線性 delta 累加器（advance 可逆、無限重寫），complete 後 watchdog 不洗版、total time 排除等退出 idle。v3.13 修 64MB CRC mismatch 診斷：逐 sector program 後 readback 比對（RMW 整 block 比對）、rewrite old sector 雙讀防 old_crc 污染 expected、資料錯誤自動降 SPI 速度重試、per-MB expected CRC 定位 first bad MB。測試步驟見 README-TEST.md。以下為 v2.3 基底說明。
 
 以 MSC v1（dry-run 已實機確認：`FLASH.ROM` 11845 bytes 偵測、
 size/start_cluster 經 CDC log）為基底，**v2 起真的燒錄**：拖
@@ -122,8 +124,12 @@ cluster、FAT chain 後到走 window）eject PASS 且 Flash 內容
 
 ## 限制（v2）
 
-- 檔案上限 64MB（erase bitmap 尺寸）；晶片 >64MB 時虛擬碟
-  容量照 JEDEC，但 >64MB 的檔案拒絕。
+- 虛擬碟容量 = 晶片容量 + 4MiB margin（64MiB 晶片 → 68MiB
+  磁碟、可用約 67.9MiB），剛好晶片大小的檔案放得下；燒錄
+  上限仍是晶片容量，超過直接拒絕。檔案上限 64MB（erase
+  bitmap 尺寸）；晶片 >64MB 時 >64MB 的檔案拒絕。
+- 燒滿 64MB 很慢：USB 全速 + 逐 sector 擦除 + 校驗粗估
+  10–30 分鐘，CDC 每 4MB 印進度；USBHS 提速為後續優化。
 - 只燒根目錄 `Flash.rom`/`Flash.bin`，燒到晶片位址 0 起。
   不備份原內容；取消/拔線留部分映像。
 - Data sector 若在任何 dir entry 出現前到達，不會被

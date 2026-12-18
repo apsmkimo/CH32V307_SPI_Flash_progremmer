@@ -1,4 +1,4 @@
-/* USBFS composite CDC+MSC drag-drop v2.1 (streaming) for
+/* USBFS composite CDC+MSC drag-drop v2.2 (streaming) for
  * YD-CH32V307VCT6, based on hardware-proven SPI test v3.
  * CDC COM (EP1/2/3) + MSC drive (EP4 OUT/EP5 IN) on the
  * Full-Speed port (PA11/12). Virtual FAT16 sized from the
@@ -23,8 +23,9 @@
  * now goes through cdc_send(), chunked to <=64 bytes, and the
  * banner/prompt no longer depends on DTR. */
 #include "ch32v30x.h"
-#include "ch32v30x_usbfs_device.h"
 #include "cdc_echo.h"
+#include "msc.h"
+#include "usbhs_device.h"
 #include <string.h>
 void *memcpy(void *d, const void *s, size_t n){
     uint8_t *dd=d; const uint8_t *ss=s;
@@ -56,6 +57,36 @@ static inline void delay_reg(uint32_t n){
     __asm volatile ("1: addi %0, %0, -1\n\tbnez %0, 1b" : "+r"(n));
 }
 void Delay_Us(uint32_t n){ delay_reg(n * 24u); }
+/* v3.8 monotonic ms for programming-time measurement.
+ * SysTick free-running up-counter, HCLK/8 = 12MHz at
+ * 96MHz core, no interrupt, CMP=max so it never reloads
+ * in practice (64-bit CNT). Main-loop tick counting was
+ * unusable: msc_poll() blocks for whole erase/program
+ * operations, so loop iterations undercount badly.
+ * Callers use unsigned subtraction, wrap-safe. */
+static void systick_init(void){
+    SysTick->CTLR = 0;
+    SysTick->CNT = 0;
+    SysTick->CMP = ~(uint64_t)0;
+    SysTick->SR = 0;
+    SysTick->CTLR = 1;   /* STE, STCLK=0 -> HCLK/8 */
+}
+uint32_t msc_now_ms(void){
+    /* CNT/12000 via 16-bit limbs: plain 64-bit division
+     * pulls in __udivdi3, unavailable in this nostdlib
+     * clang/lld link. Result wraps at 2^32 ms (49 days);
+     * callers subtract unsigned, so wrap is harmless. */
+    uint64_t cnt = SysTick->CNT;
+    uint32_t rem = 0, ms = 0;
+    int i;
+    for (i = 3; i >= 0; i--) {
+        uint32_t cur = (rem << 16) |
+                       ((uint32_t)(cnt >> (i * 16)) & 0xFFFFu);
+        ms = (ms << 16) | (cur / 12000u);
+        rem = cur % 12000u;
+    }
+    return ms;
+}
 void Delay_Ms(uint32_t n){ while(n--) delay_reg(24000u); }
 
 #define LED_RED_PORT  GPIOA
@@ -76,7 +107,33 @@ static void led_init(void){
     GPIO_ResetBits(LED_BLUE_PORT, LED_BLUE_PIN);
 }
 
-/* SPI1 mode 0, MSB first, BR=011 -> PCLK2/16 (~6MHz @96MHz) */
+/* SPI1 mode 0, MSB first. PCLK2=96MHz; candidate clocks
+ * 48/24/12/6MHz (BR 0/1/2/3). The chip is rated for 48MHz,
+ * but Dupont wiring may not be: on hardware 2026-12-17 the
+ * old double-read check passed 24MHz, then a 670B burn CRC-
+ * failed and JEDEC read back garbage (16 1C 30). v3.3
+ * therefore requires 8/8 identical, plausible JEDEC IDs at
+ * boot for the chosen speed, re-verifies 8/8 before every
+ * programming run, and drops one speed step on any mismatch
+ * (6MHz is the hardware-proven floor; if even 6MHz does not
+ * match the boot ID, programming is refused). */
+static const uint8_t spi_br_table[4] = {0, 1, 2, 3};
+static const char *const spi_mhz_table[4] =
+    {"48MHz", "24MHz", "12MHz", "6MHz"};
+static uint8_t spi_speed_idx = 3;      /* start conservative */
+static uint8_t spi_br = 3;             /* 3=/16 6MHz */
+static char spi_mode_str[72] = "6MHz (not negotiated yet)";
+static uint8_t boot_jedec_id[3] = {0xFF, 0xFF, 0xFF};
+static uint8_t boot_id_stable = 0;     /* 8/8 identical at boot */
+static uint8_t flash_fast_read = 0;    /* Macronix C2: 0x0C */
+/* v3.16: GPIO slew for CS/SCK/MOSI. 50MHz slew on Dupont
+ * wiring rings badly (2026-12-18: 24MHz JEDEC 8/8 stable
+ * yet data verify error at 2MB into a 64MB burn). Low
+ * drive (GPIO_Speed_10MHz) softens edges; if 24MHz then
+ * cannot hold 8/8 ID, negotiation drops to 12MHz where
+ * the softer edge is well within timing. CONFIG.INI
+ * drive=high restores 50MHz slew. Default low. */
+static uint8_t spi_drive_low = 1;
 #define FLASH_CS_PORT GPIOA
 #define FLASH_CS_PIN  GPIO_Pin_4
 static void spi1_init(void){
@@ -84,7 +141,8 @@ static void spi1_init(void){
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_SPI1,
                            ENABLE);
     g.GPIO_Mode = GPIO_Mode_Out_PP;
-    g.GPIO_Speed = GPIO_Speed_50MHz;
+    g.GPIO_Speed = spi_drive_low ? GPIO_Speed_10MHz
+                                 : GPIO_Speed_50MHz;
     g.GPIO_Pin = FLASH_CS_PIN;
     GPIO_Init(FLASH_CS_PORT, &g);
     GPIO_SetBits(FLASH_CS_PORT, FLASH_CS_PIN);
@@ -96,14 +154,17 @@ static void spi1_init(void){
     GPIO_Init(GPIOA, &g);
     SPI1->CTLR1 = 0;
     SPI1->CTLR1 = SPI_CTLR1_MSTR | SPI_CTLR1_SSM | SPI_CTLR1_SSI |
-                  (3u << 3) | SPI_CTLR1_SPE;
+                  ((uint32_t)spi_br << 3) | SPI_CTLR1_SPE;
 }
+static int spi_timeout;
 static uint8_t spi1_xfer(uint8_t out){
     uint32_t guard = 100000u;
     while (!(SPI1->STATR & SPI_STATR_TXE) && --guard) { }
+    if (!guard) spi_timeout = 1;
     SPI1->DATAR = out;
     guard = 100000u;
     while (!(SPI1->STATR & SPI_STATR_RXNE) && --guard) { }
+    if (!guard) spi_timeout = 1;
     return (uint8_t)SPI1->DATAR;
 }
 static void flash_cs(int active){
@@ -111,13 +172,27 @@ static void flash_cs(int active){
     else        GPIO_SetBits(FLASH_CS_PORT, FLASH_CS_PIN);
     Delay_Us(2);
 }
+/* v3.9: recover after a flash op timeout / ID reading
+ * FF FF FF (2026-12-18 64MB run: page program timeout,
+ * then JEDEC FF = MISO pulled up, chip not driving --
+ * busy, browned out, or SPI peripheral wedged). CS high,
+ * clear any overrun, reinit SPI1 at the current clock. */
+static void spi_recover(void){
+    GPIO_SetBits(FLASH_CS_PORT, FLASH_CS_PIN);
+    Delay_Ms(1);
+    (void)SPI1->STATR;
+    (void)SPI1->DATAR;          /* clear OVR */
+    spi_timeout = 0;
+    spi1_init();
+    Delay_Ms(1);
+}
 
+/* CDC now on USBHS EP5 (single cable); chunk <=512. */
 static void cdc_send(const char *s, uint16_t len){
-    uint32_t guard = 2000u;
+    uint32_t guard = 200u;   /* ~20ms max, then drop */
     while (len && guard--) {
-        uint16_t chunk = len > 64u ? 64u : len;
-        if (USBFS_Endp_DataUp(DEF_UEP3, (uint8_t *)s, chunk,
-                              DEF_UEP_CPY_LOAD) == 0) {
+        uint16_t chunk = len > 512u ? 512u : len;
+        if (USBHS_CDC_DataUp((uint8_t *)s, chunk) == 0) {
             s += chunk;
             len = (uint16_t)(len - chunk);
         } else Delay_Us(100);
@@ -135,36 +210,582 @@ static void cdc_hex8(uint8_t v){
     cdc_send(buf, 2);
 }
 
-static void cmd_jedec_id(void){
-    uint8_t id[3], status;
+static uint8_t flash_status(void); /* defined below */
+static int flash_wait_wip_clear(uint32_t timeout_ms);
+/* v3.15: chip mode reset. Hardware 2026-12-18 v3.14:
+ * 'i' consistently read JEDEC 00 00 14, live re-read
+ * sample 02 00 10 -- shifted-looking garbage vs the real
+ * C2 20 1A, at every speed. A plain wiring/speed fault
+ * gives FF (MISO pulled up) or random bytes; a consistent
+ * shifted stream means the chip is answering a different
+ * protocol than the one we think we sent: left in QPI
+ * mode, 4-byte-address mode, continuous-read (XIP) mode,
+ * or deep power-down by a previous run / interrupted
+ * transfer, so 0x9F is consumed as address/dummy/mode
+ * bits and the reply is offset. Recover with the standard
+ * exit sequence, each command in its own CS frame:
+ * 0xFF exit QPI, 0xE9 exit 4-byte mode, 0xAB release
+ * deep power-down, then 0x66+0x99 software reset (JEDEC
+ * reset; Macronix RSTEN/RST). Harmless on a chip already
+ * in normal SPI mode. Call at boot before RDID and from
+ * 'i' recovery; never mid-programming (reset during an
+ * erase/program would abort it). */
+static void flash_cmd1(uint8_t cmd){
+    flash_cs(1);
+    spi1_xfer(cmd);
+    flash_cs(0);
+    Delay_Us(50);
+}
+static int flash_chip_reset(void){
+    uint8_t st;
+    flash_cs(0);            /* ensure CS high, end any frame */
+    Delay_Ms(1);
+    /* v3.17: never reset a busy chip. Hardware 2026-12-18
+     * v3.16: data verify error at 12MHz, recovery sent the
+     * reset sequence and the chip then read ID 00 00 00
+     * persistently. A reset issued during an erase/program
+     * (whose WIP polling may have been fooled by a status
+     * glitch reading 00) can abort the operation and leave
+     * the part unresponsive. Wait for WIP to clear first
+     * (debounced); if still busy after 3s, skip the reset
+     * and let the caller keep waiting instead. Status FF
+     * is ambiguous (busy vs no chip): proceed, the reset
+     * sequence is harmless if nothing is there. */
+    st = flash_status();
+    if (st != 0xFF && (st & 0x01u) &&
+        !flash_wait_wip_clear(3000)) {
+        cdc_puts("[SPI] chip reset skipped: still busy, "
+                 "status ");
+        cdc_hex8(flash_status());
+        cdc_puts("\r\n");
+        return 0;
+    }
+    flash_cmd1(0xFF);       /* exit QPI / continuous read */
+    flash_cmd1(0xE9);       /* exit 4-byte address mode */
+    flash_cmd1(0xAB);       /* release deep power-down */
+    Delay_Ms(1);
+    flash_cmd1(0x66);       /* reset enable */
+    flash_cmd1(0x99);       /* reset */
+    Delay_Ms(5);            /* tRST / power-up recovery */
+    return 1;
+}
+/* ---- SPI speed negotiation (v3.3) ---- */
+static void spi_read_jedec(uint8_t id[3]){
     flash_cs(1);
     spi1_xfer(0x9F);
     id[0] = spi1_xfer(0xFF);
     id[1] = spi1_xfer(0xFF);
     id[2] = spi1_xfer(0xFF);
     flash_cs(0);
-    flash_cs(1);
-    spi1_xfer(0x05);
-    status = spi1_xfer(0xFF);
-    flash_cs(0);
+}
+static int jedec_manufacturer_plausible(uint8_t m){
+    switch (m) {
+    case 0x01: /* Spansion/Cypress/Infineon */
+    case 0x1C: /* Eon */
+    case 0x1F: /* Atmel/Adesto */
+    case 0x20: /* Micron/ST */
+    case 0x37: /* AMIC */
+    case 0x68: /* Boya */
+    case 0x85: /* Puya */
+    case 0x89: /* Intel */
+    case 0x9D: /* ISSI */
+    case 0xA1: /* Fudan */
+    case 0xBF: /* SST/Microchip */
+    case 0xC2: /* Macronix */
+    case 0xC8: /* GigaDevice */
+    case 0xEF: /* Winbond */
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int jedec_id_plausible(const uint8_t id[3]){
+    return jedec_manufacturer_plausible(id[0]) &&
+           id[1] != 0x00 && id[1] != 0xFF &&
+           id[2] >= 0x16 && id[2] <= 0x1D; /* 4MB..512MB */
+}
+/* Unknown-manufacturer IDs are accepted only where the
+ * caller allows it (the proven 6MHz floor), and never for
+ * an all-FF/all-00 MISO pattern. */
+static int jedec_id_acceptable(const uint8_t id[3],
+                               int allow_unknown){
+    return jedec_id_plausible(id) ||
+           (allow_unknown && id[0] != 0x00 && id[0] != 0xFF &&
+            id[1] != 0x00 && id[1] != 0xFF &&
+            id[2] >= 0x16 && id[2] <= 0x1D);
+}
+/* Capacity from the JEDEC density byte (0x1A -> 64MB),
+ * with the historical fallback/clamp for absent or
+ * out-of-range IDs. *fallback reports that the returned
+ * capacity is not a clean decode of the ID. */
+static uint32_t jedec_capacity_bytes(const uint8_t id[3],
+                                     int *fallback){
+    *fallback = 0;
+    if ((id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF) ||
+        (id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00) ||
+        id[2] < 0x16) { /* <4MB: FAT16 cluster count too low */
+        *fallback = 1;
+        return 64u * 1024u * 1024u;
+    }
+    if (id[2] > 0x1D) {
+        *fallback = 1;
+        return 512u * 1024u * 1024u;
+    }
+    return 1u << id[2];
+}
+/* Read JEDEC ID 8 times at the current clock. Returns 1 if
+ * all 8 are identical (first read copied to id_out); the
+ * first mismatching sample, if any, goes to bad_out. */
+static int spi_jedec_stable8(uint8_t id_out[3],
+                             uint8_t bad_out[3]){
+    uint8_t first[3];
+    int i;
+    spi_read_jedec(first);
+    if (id_out) memcpy(id_out, first, 3);
+    if (bad_out) memcpy(bad_out, first, 3);
+    for (i = 1; i < 8; i++) {
+        uint8_t id[3];
+        Delay_Us(50);
+        spi_read_jedec(id);
+        if (memcmp(id, first, 3)) {
+            if (bad_out) memcpy(bad_out, id, 3);
+            return 0;
+        }
+    }
+    return 1;
+}
+static void spi_set_speed(uint8_t idx){
+    spi_speed_idx = idx;
+    spi_br = spi_br_table[idx];
+    spi1_init();
+    Delay_Ms(2);
+}
+static char *spi_mode_append(char *p, const char *s){
+    while (*s) *p++ = *s++;
+    return p;
+}
+static char *spi_mode_append_hex8(char *p, uint8_t v){
+    static const char hex[] = "0123456789ABCDEF";
+    *p++ = hex[v >> 4];
+    *p++ = hex[v & 0x0Fu];
+    return p;
+}
+static void spi_mode_update(const char *note){
+    char *p = spi_mode_str;
+    p = spi_mode_append(p, spi_mhz_table[spi_speed_idx]);
+    p = spi_mode_append(p, " ID ");
+    p = spi_mode_append_hex8(p, boot_jedec_id[0]);
+    *p++ = ' ';
+    p = spi_mode_append_hex8(p, boot_jedec_id[1]);
+    *p++ = ' ';
+    p = spi_mode_append_hex8(p, boot_jedec_id[2]);
+    if (note) {
+        p = spi_mode_append(p, " (");
+        p = spi_mode_append(p, note);
+        *p++ = ')';
+    }
+    *p = 0;
+}
+static void cdc_puts_jedec(const uint8_t id[3]){
+    cdc_hex8(id[0]); cdc_puts(" ");
+    cdc_hex8(id[1]); cdc_puts(" ");
+    cdc_hex8(id[2]);
+}
+static void cdc_puts_u32(uint32_t v){
+    char buf[11];
+    int n = 0;
+    if (!v) { cdc_puts("0"); return; }
+    while (v) { buf[n++] = (char)('0' + v % 10u); v /= 10u; }
+    while (n) cdc_send(&buf[--n], 1);
+}
+/* Boot negotiation: highest speed whose JEDEC ID reads
+ * 8/8 identical and plausible. An unknown-manufacturer ID
+ * that is 8/8 stable with a sane capacity byte is accepted
+ * only at the 6MHz floor (conservative). If nothing is
+ * stable, stay at 6MHz with boot_id_stable=0; capacity
+ * fallback in main() then applies and programming will be
+ * refused until a stable ID is seen. */
+/* cap_mhz: CONFIG.INI spi_speed cap (0=auto). Negotiation
+ * starts at the cap and only drops: a forced speed that is
+ * not 8/8 JEDEC-stable falls back, never burns unstable. */
+static void spi_negotiate_boot(uint8_t cap_mhz){
+    /* v3.15: auto starts at 24MHz, not 48: probing 48MHz on
+     * Dupont wiring gains nothing (never stable there) and
+     * leaves the bus in its worst signal state before the
+     * real negotiation. 48MHz only when CONFIG.INI asks. */
+    uint8_t idx = cap_mhz == 6 ? 3 : cap_mhz == 12 ? 2 :
+                  cap_mhz == 48 ? 0 : 1;
+    for (; idx < 4; idx++) {
+        uint8_t id[3], bad[3], st;
+        spi_set_speed(idx);
+        /* v3.11: a chip still busy (MCU reset mid-erase) or
+         * still in power-up ignores RDID and reads FF.
+         * Wait briefly for WIP to clear before judging the
+         * speed. Status FF is ambiguous (no chip vs busy),
+         * so do not burn the full wait on it; the boot
+         * caller retries the whole negotiation. */
+        st = flash_status();
+        if (st != 0xFF && (st & 0x01u))
+            flash_wait_wip_clear(100);
+        if (spi_jedec_stable8(id, bad) &&
+            jedec_id_acceptable(id, idx == 3)) {
+            memcpy(boot_jedec_id, id, 3);
+            boot_id_stable = 1;
+            spi_mode_update(jedec_id_plausible(id) ?
+                            "8/8 stable" :
+                            "8/8 stable, unknown mfr, floor");
+            return;
+        }
+        if (idx == 3) memcpy(boot_jedec_id, id, 3);
+    }
+    boot_id_stable = 0;
+    spi_mode_update("ID unstable/no chip, conservative");
+}
+/* Called by msc.c before the first erase/program of a run.
+ * Re-verify 8/8 JEDEC == boot ID at the current speed; on
+ * mismatch drop one speed step and retry, down to 6MHz.
+ * Returns 0 (refuse to program) if even 6MHz mismatches. */
+/* Wait until WIP clears before reading JEDEC: during an
+ * erase/program the chip ignores RDID (MISO floats high,
+ * ID reads FF FF FF), so an ID check issued while busy
+ * looks like a dead chip. Status FF is ambiguous (busy
+ * vs not responding); caller recovers and retries. */
+static int flash_wait_wip_clear(uint32_t timeout_ms){
+    /* v3.17: require 3 consecutive WIP=0 status reads 1ms
+     * apart. A single status read glitching to 00 on
+     * marginal wiring previously declared an erase/program
+     * finished early; the next command (program / RDID /
+     * chip reset) then hit a still-busy chip, which ignores
+     * it and can read back 00 00 00. During a real erase/
+     * program status has WEL+WIP set, so 00 is suspect. */
+    uint32_t waited = 0;
+    int clear_streak = 0;
+    for (;;) {
+        uint8_t st = flash_status();
+        if ((st & 0x01u) == 0) {
+            if (++clear_streak >= 3) return 1;
+        } else {
+            clear_streak = 0;
+        }
+        if (waited >= timeout_ms) return 0;
+        Delay_Ms(1);
+        waited++;
+    }
+}
+int prog_flash_prepare(void){
+    for (;;) {
+        uint8_t id[3], bad[3];
+        int stable = 0, attempt;
+        /* v3.9: up to 3 attempts per speed: wait WIP, check
+         * 8/8, recover SPI between attempts. A transient
+         * FF/busy reading must not refuse the whole run. */
+        for (attempt = 0; attempt < 3 && !stable; attempt++) {
+            if (attempt) { spi_recover(); Delay_Ms(50); }
+            flash_wait_wip_clear(1000);
+            stable = spi_jedec_stable8(id, bad);
+            if (stable && boot_id_stable &&
+                memcmp(id, boot_jedec_id, 3))
+                stable = 0;   /* stable but wrong chip/ID */
+            if (stable && !boot_id_stable &&
+                !jedec_id_plausible(id))
+                stable = 0;
+        }
+        if (stable && boot_id_stable) {
+            cdc_puts("[SPI] pre-program ID OK ");
+            cdc_puts_jedec(id);
+            cdc_puts(" @");
+            cdc_puts(spi_mhz_table[spi_speed_idx]);
+            cdc_puts(" (8/8)\r\n");
+            return 1;
+        }
+        if (stable && !boot_id_stable && spi_speed_idx == 3) {
+            /* Chip appeared / settled after an unstable boot:
+             * accept only at the proven floor. Note the FAT
+             * volume was sized with the boot fallback. */
+            memcpy(boot_jedec_id, id, 3);
+            boot_id_stable = 1;
+            flash_fast_read = (id[0] == 0xC2);
+            spi_mode_update("8/8 stable, late ID at floor");
+            cdc_puts("[SPI] pre-program ID OK ");
+            cdc_puts_jedec(id);
+            cdc_puts(" @6MHz (8/8, late ID)\r\n");
+            return 1;
+        }
+        cdc_puts("[SPI] pre-program ID unstable @");
+        cdc_puts(spi_mhz_table[spi_speed_idx]);
+        cdc_puts(": first ");
+        cdc_puts_jedec(id);
+        cdc_puts(", sample ");
+        cdc_puts_jedec(bad);
+        cdc_puts(", want ");
+        cdc_puts_jedec(boot_jedec_id);
+        if (spi_speed_idx >= 3) {
+            cdc_puts(" -- refusing to program\r\n");
+            spi_mode_update("ID mismatch at floor");
+            return 0;
+        }
+        cdc_puts(" -- dropping to ");
+        cdc_puts(spi_mhz_table[spi_speed_idx + 1]);
+        cdc_puts("\r\n");
+        spi_set_speed((uint8_t)(spi_speed_idx + 1));
+        if (boot_id_stable)
+            spi_mode_update("dropped pre-program");
+    }
+}
+/* v3.13: msc.c detected a data readback error (programmed
+ * sector does not read back as written, or two reads of the
+ * same sector disagree). JEDEC 8/8 stability at 24MHz does
+ * not guarantee data integrity over a 64MB burn on Dupont
+ * wiring (2026-12-18: ID stable, CRC mismatch twice), so
+ * drop the SPI clock one step for the rest of the run.
+ * The next boot / config re-negotiation may raise it again
+ * only through the usual 8/8 JEDEC check. */
+int prog_flash_speed_drop(void){
+    if (spi_speed_idx >= 3) return 0;
+    cdc_puts("[SPI] data verify error @");
+    cdc_puts(spi_mhz_table[spi_speed_idx]);
+    cdc_puts(" -- dropping to ");
+    cdc_puts(spi_mhz_table[spi_speed_idx + 1]);
+    cdc_puts("\r\n");
+    spi_set_speed((uint8_t)(spi_speed_idx + 1));
+    spi_mode_update("dropped: data verify error");
+    /* v3.16: persist this speed as the cap for subsequent
+     * runs/boots so the next 64MB drag does not re-hit the
+     * same marginal speed. Deferred persist in msc_poll. */
+    msc_learn_speed_cap(spi_speed_idx == 1 ? 24 :
+                        spi_speed_idx == 2 ? 12 : 6);
+    return 1;
+}
+/* v3.9: called by msc.c after an erase/program/read
+ * timeout mid-run. Reinit SPI, wait for the chip to stop
+ * being busy (a timed-out erase may still be running;
+ * 64KB erase max ~2s), then require 8/8 JEDEC == boot ID
+ * (3 attempts). 1 = chip responding, safe to retry the
+ * sector; 0 = still dead, caller fails the run. */
+int prog_flash_recover(void){
+    int stage;
+    /* v3.17 redesign. Hardware 2026-12-18 v3.16: error at
+     * 24MHz -> drop 12MHz -> recovered; error at 12MHz
+     * (offset 1048576) -> drop 6MHz -> recovery ID sample
+     * 00 00 00 x3, FAILED, and ID stayed 00 00 00 after.
+     * v3.16 recovery reset the chip on attempts 2/3 without
+     * first proving WIP had cleared (its WIP wait accepted
+     * a single status read, and a 00 glitch reads as "not
+     * busy"). Resetting mid-erase/program can leave the
+     * part unresponsive. New sequence, graceful to 6MHz:
+     * 1. Drop straight to the 6MHz floor, reinit SPI.
+     * 2. Poll status (logged samples) up to 5s for WIP to
+     *    clear, debounced, WITHOUT chip reset.
+     * 3. Only once WIP is clear, check JEDEC 8/8; if still
+     *    bad, chip reset once and re-check. A second reset
+     *    with longer settle is the last resort.
+     * If WIP never clears, keep waiting in 5s rounds (max
+     * 3) rather than resetting a busy chip. */
+    if (spi_speed_idx < 3) {
+        spi_set_speed(3);
+        cdc_puts("[SPI] recovery: dropping to 6MHz\r\n");
+        spi_mode_update("recovery at floor");
+    }
+    spi_recover();
+    for (stage = 0; stage < 3; stage++) {
+        uint8_t id[3], bad[3], st = 0xFF;
+        uint32_t waited = 0;
+        int clear_streak = 0, wip_clear = 0;
+        while (waited < 5000u) {
+            st = flash_status();
+            if ((st & 0x01u) == 0) {
+                if (++clear_streak >= 3) { wip_clear = 1; break; }
+            } else {
+                clear_streak = 0;
+            }
+            if (waited && (waited % 1000u) == 0) {
+                cdc_puts("[SPI] recovery: waiting WIP, "
+                         "status ");
+                cdc_hex8(st);
+                cdc_puts(" @6MHz\r\n");
+            }
+            Delay_Ms(10);
+            waited += 10u;
+        }
+        cdc_puts("[SPI] recovery stage ");
+        cdc_puts_u32((uint32_t)stage + 1);
+        cdc_puts(": status ");
+        cdc_hex8(st);
+        cdc_puts(wip_clear ? " WIP clear" : " WIP STUCK");
+        cdc_puts(" after ");
+        cdc_puts_u32(waited);
+        cdc_puts("ms @6MHz\r\n");
+        if (!wip_clear) continue;   /* never reset busy chip */
+        if (spi_jedec_stable8(id, bad) &&
+            (!boot_id_stable || !memcmp(id, boot_jedec_id, 3))) {
+            cdc_puts("[SPI] recovered, ID ");
+            cdc_puts_jedec(id);
+            cdc_puts(" @6MHz\r\n");
+            spi_mode_update("recovered at floor");
+            return 1;
+        }
+        cdc_puts("[SPI] recovery stage ");
+        cdc_puts_u32((uint32_t)stage + 1);
+        cdc_puts(" ID sample ");
+        cdc_puts_jedec(bad);
+        cdc_puts(" status ");
+        cdc_hex8(flash_status());
+        cdc_puts(" @6MHz\r\n");
+        if (stage < 2) {
+            /* WIP proven clear above: reset is safe now. */
+            flash_chip_reset();
+            Delay_Ms(stage == 0 ? 100u : 300u);
+            spi_recover();
+        }
+    }
+    cdc_puts("[SPI] recovery FAILED, ID still unstable "
+             "(last status ");
+    cdc_hex8(flash_status());
+    cdc_puts(")\r\n");
+    spi_mode_update("ID mismatch at floor");
+    return 0;
+}
+
+/* v3.11: CDC 'm' live JEDEC re-read. Boot negotiation can
+ * end at FF FF FF (chip still powering up, busy, or swapped
+ * after boot) while 'i' later reads a perfectly good ID;
+ * 'm' used to keep showing that stale boot cache forever.
+ * Re-read now (wait WIP, up to 3 attempts with SPI recover
+ * between, 8/8 stable + plausible required) and adopt a
+ * valid ID into the boot cache, SPI mode string and MSC
+ * cached ID/capacity. A failed re-read keeps the previous
+ * cache untouched. The mounted volume geometry is not
+ * resized (msc_update_jedec reports the mismatch). */
+static void spi_refresh_jedec_for_status(void){
+    uint8_t old_id[3], id[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t bad[3] = {0xFF, 0xFF, 0xFF};
+    int attempt;
+    memcpy(old_id, boot_jedec_id, 3);
+    for (attempt = 0; attempt < 3; attempt++) {
+        uint8_t st;
+        if (attempt == 1) { spi_recover(); Delay_Ms(50); }
+        if (attempt == 2) flash_chip_reset();
+        st = flash_status();
+        /* WIP set (status FF included: busy, protection bits,
+         * or no chip) -- wait a bounded time, then still try
+         * RDID; the 8/8 plausibility check decides. A dead
+         * chip costs ~0.3s per attempt on this diagnostic
+         * command, a busy erase usually clears in time. */
+        if (st & 0x01u) flash_wait_wip_clear(300);
+        if (!spi_jedec_stable8(id, bad)) continue;
+        if (!jedec_id_acceptable(id, spi_speed_idx == 3)) {
+            memcpy(bad, id, 3);
+            continue;
+        }
+        {
+            int fallback, adopted;
+            int changed = memcmp(old_id, id, 3) ||
+                          !boot_id_stable;
+            uint32_t capacity =
+                jedec_capacity_bytes(id, &fallback);
+            adopted = msc_update_jedec(id, capacity, fallback);
+            if (adopted < 0) {
+                cdc_puts("[SPI] live JEDEC ");
+                cdc_puts_jedec(id);
+                cdc_puts(" not adopted while programming; "
+                         "press m again when idle\r\n");
+                return;
+            }
+            memcpy(boot_jedec_id, id, 3);
+            boot_id_stable = 1;
+            flash_fast_read = (id[0] == 0xC2);
+            spi_mode_update(changed ? "8/8 stable, live re-read"
+                                    : "8/8 stable");
+            if (changed) {
+                cdc_puts("[SPI] live JEDEC ");
+                cdc_puts_jedec(id);
+                cdc_puts(" adopted (was ");
+                cdc_puts_jedec(old_id);
+                cdc_puts("), chip ");
+                cdc_puts_u32(capacity >> 20);
+                cdc_puts("MB");
+                if (!adopted)
+                    cdc_puts("; volume sized at boot, "
+                             "replug to resize");
+                cdc_puts("\r\n");
+            }
+            return;
+        }
+    }
+    cdc_puts("[SPI] live JEDEC re-read failed (sample ");
+    cdc_puts_jedec(bad);
+    cdc_puts("), keeping cached ");
+    cdc_puts_jedec(old_id);
+    cdc_puts("\r\n");
+}
+
+static void flash_read_cmd(uint32_t addr);
+/* v3.15: 'i' must never just print FF FF FF at whatever
+ * speed boot negotiation happened to leave behind (user
+ * report 2026-12-18: v3.14 'i' read no ID at all while
+ * v3.11/v3.12 read C2 20 1A; the 'i' path itself was
+ * unchanged, so the bus state/speed it inherited was the
+ * suspect). Try the current speed first; on an implausible
+ * ID, wait WIP, recover SPI, drop one speed step and retry
+ * down to the 6MHz floor, logging the raw bytes at every
+ * step. A plausible ID at a lower speed is adopted (speed,
+ * boot cache, mode string) so 'm' and programming agree. */
+static void cmd_jedec_id(void){
+    uint8_t id[3] = {0xFF, 0xFF, 0xFF}, status = 0xFF;
+    uint8_t idx = spi_speed_idx, orig_idx = spi_speed_idx;
+    int ok = 0;
+    for (;;) {
+        int attempt;
+        for (attempt = 0; attempt < 3 && !ok; attempt++) {
+            if (attempt == 1) { spi_recover(); Delay_Ms(20); }
+            if (attempt == 2) flash_chip_reset();
+            status = flash_status();
+            if (status & 0x01u) flash_wait_wip_clear(300);
+            spi_read_jedec(id);
+            ok = jedec_id_acceptable(id, idx == 3);
+            if (!ok && attempt == 2) {
+                cdc_puts("[SPI] i raw @");
+                cdc_puts(spi_mhz_table[idx]);
+                cdc_puts(": ");
+                cdc_puts_jedec(id);
+                cdc_puts(" status ");
+                cdc_hex8(status);
+                cdc_puts("\r\n");
+            }
+        }
+        if (ok || idx >= 3) break;
+        idx++;
+        spi_set_speed(idx);
+    }
+    if (ok) {
+        if (idx != orig_idx) { /* adopted lower speed */
+            memcpy(boot_jedec_id, id, 3);
+            boot_id_stable = 1;
+            flash_fast_read = (id[0] == 0xC2);
+            spi_mode_update("8/8 stable, i fallback");
+            cdc_puts("[SPI] ID OK at ");
+            cdc_puts(spi_mhz_table[idx]);
+            cdc_puts(", adopted\r\n");
+        }
+        status = flash_status();
+    }
     cdc_puts("JEDEC ID: ");
     cdc_hex8(id[0]); cdc_puts(" ");
     cdc_hex8(id[1]); cdc_puts(" ");
     cdc_hex8(id[2]);
     cdc_puts("  Status: ");
     cdc_hex8(status);
+    cdc_puts("  @");
+    cdc_puts(spi_mhz_table[spi_speed_idx]);
     cdc_puts("\r\n");
-    if (id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF)
-        cdc_puts("FF FF FF = no chip responding: check CS/SCK/MISO/MOSI, VCC 3.3V, WP#/HOLD# high.\r\n");
-    else if (id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00)
+    if (!ok && id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF)
+        cdc_puts("FF FF FF at all speeds = no chip responding: check CS/SCK/MISO/MOSI, VCC 3.3V, WP#/HOLD# high, replug.\r\n");
+    else if (!ok && id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00)
         cdc_puts("00 00 00 = MISO stuck low: check MISO wiring / shorts.\r\n");
 }
 static void cmd_read16(void){
     uint8_t i, data[16];
-    flash_cs(1);
-    spi1_xfer(0x13);              /* READ4B */
-    spi1_xfer(0x00); spi1_xfer(0x00);
-    spi1_xfer(0x00); spi1_xfer(0x00);
+    flash_read_cmd(0);
     for (i = 0; i < 16; i++) data[i] = spi1_xfer(0xFF);
     flash_cs(0);
     cdc_puts("00000000: ");
@@ -193,6 +814,21 @@ static void flash_cmd_addr(uint8_t cmd, uint32_t addr){
     spi1_xfer((uint8_t)(addr >> 8));
     spi1_xfer((uint8_t)addr);
 }
+/* Start a read: FASTREAD4B 0x0C + 8 dummy cycles when the
+ * chip is Macronix (JEDEC C2, datasheet-supported), else
+ * plain READ4B 0x13. Dual-output DREAD4B 0x3C exists on
+ * this chip but CH32V307 SPI1 is single-line: dual would
+ * need GPIO bit-bang (~10MHz clock x2 lines = ~2.4MB/s),
+ * slower than 48MHz hardware SPI single-line (~6MB/s), so
+ * fast-read single-line is the faster no-rewire option. */
+static void flash_read_cmd(uint32_t addr){
+    if (flash_fast_read) {
+        flash_cmd_addr(0x0C, addr);   /* FASTREAD4B */
+        spi1_xfer(0xFF);              /* dummy byte */
+    } else {
+        flash_cmd_addr(0x13, addr);   /* READ4B */
+    }
+}
 static uint8_t flash_status(void){
     uint8_t st;
     flash_cs(1);
@@ -207,13 +843,27 @@ static void flash_wren(void){
     flash_cs(0);
     red_toggle();
 }
-/* Poll WIP (status bit0) until clear; timeout in ms. 1=ok 0=timeout */
-static int flash_wait_ready(uint32_t timeout_ms){
-    while (timeout_ms--) {
-        if ((flash_status() & 0x01u) == 0) return 1;
-        Delay_Ms(1);
+/* Poll WIP until clear. Page program typ 0.25ms: polling
+ * every 1ms (v2) added ~0.5ms/page average = ~2min over a
+ * 64MB image. Poll every ~20us instead. */
+static int flash_wait_ready_us(uint32_t timeout_us){
+    /* v3.17: 3 consecutive WIP=0 reads, 50us apart (see
+     * flash_wait_wip_clear). One 00 glitch must not end an
+     * erase/program wait early. */
+    int clear_streak = 0;
+    while (timeout_us >= 50u) {
+        if ((flash_status() & 0x01u) == 0) {
+            if (++clear_streak >= 3) return 1;
+        } else {
+            clear_streak = 0;
+        }
+        Delay_Us(50);
+        timeout_us -= 50u;
     }
-    return (flash_status() & 0x01u) == 0;
+    return clear_streak >= 3;
+}
+static int flash_wait_ready(uint32_t timeout_ms){
+    return flash_wait_ready_us(timeout_ms * 1000u);
 }
 static uint8_t pattern_byte(uint32_t addr, int invert){
     uint8_t v = (uint8_t)(addr ^ (addr >> 8) ^ 0xA5u);
@@ -224,7 +874,7 @@ static uint8_t pattern_byte(uint32_t addr, int invert){
 static int verify_region(uint32_t addr, uint32_t len, int invert,
                          int erased){
     uint32_t i;
-    flash_cmd_addr(0x13, addr);   /* READ4B */
+    flash_read_cmd(addr);
     for (i = 0; i < len; i++) {
         uint8_t got = spi1_xfer(0xFF);
         uint8_t want = erased ? 0xFFu
@@ -312,43 +962,212 @@ static void cmd_test(char c){
 static int led_result = -1;   /* -1 none, 1 PASS, 0 FAIL */
 void msc_led_result(int pass){ led_result = pass; }
 int prog_flash_erase4k(uint32_t addr){
+    int ok;
+    spi_timeout = 0;
     flash_wren();
     flash_cmd_addr(0x21, addr);       /* SE4B */
     flash_cs(0);
-    return flash_wait_ready(2000);
+    Delay_Ms(10);   /* v3.17: sector erase cannot finish
+                     * faster; do not trust early status */
+    ok = flash_wait_ready(2000) && !spi_timeout;
+    if (!ok) spi_recover();   /* v3.9: unwedge SPI/CS */
+    return ok;
+}
+int prog_flash_erase64k(uint32_t addr){
+    int ok;
+    spi_timeout = 0;
+    flash_wren();
+    flash_cmd_addr(0xDC, addr);       /* BE4B 64KB */
+    flash_cs(0);
+    Delay_Ms(100);  /* v3.17: 64KB erase typ 0.28s; a WIP
+                     * clear before this is a status glitch */
+    ok = flash_wait_ready(3000) && !spi_timeout; /* typ 0.28s */
+    if (!ok) spi_recover();
+    return ok;
 }
 int prog_flash_program(uint32_t addr, const uint8_t *buf,
                        uint32_t len){
     uint32_t i;
+    int ok;
+    spi_timeout = 0;
     flash_wren();
     flash_cmd_addr(0x12, addr);       /* PP4B */
     for (i = 0; i < len; i++) spi1_xfer(buf[i]);
     flash_cs(0);
-    return flash_wait_ready(100);
+    Delay_Us(100);  /* v3.17: page program min busy time */
+    /* typ 0.25ms, max a few ms; 500ms only trips when the
+     * chip stops responding (status FF / WIP stuck). */
+    ok = flash_wait_ready(500) && !spi_timeout;
+    if (!ok) spi_recover();
+    return ok;
 }
 int prog_flash_read(uint32_t addr, uint8_t *buf, uint32_t len){
     uint32_t i;
-    flash_cmd_addr(0x13, addr);       /* READ4B */
+    spi_timeout = 0;
+    flash_read_cmd(addr);
     for (i = 0; i < len; i++) buf[i] = spi1_xfer(0xFF);
     flash_cs(0);
-    return 1;
+    if (spi_timeout) spi_recover();
+    return !spi_timeout;   /* 0 = SPI flag timeout */
+}
+
+/* ---- v3.7 CONFIG.INI persistence ----
+ * Board 24C64 EEPROM pins are not documented in the pinmap,
+ * so settings live in the MCU flash last 4KB page
+ * (0x3F000; Link.ld FLASH length cut to 252K to reserve
+ * it). One erase+program per actual change only (wear:
+ * config edits are rare; ~10k cycles). Bad magic/checksum
+ * -> defaults, never brick. */
+/* v3.17: FPEC erase/program must use the 0x08000000 flash
+ * alias. The 0x0003F000 shadow address reads back fine but
+ * stores/erase targeting it do not reliably trigger the
+ * FPEC (2026-12-18: learned cap persist FAILED on
+ * hardware; persist had never been hardware-verified).
+ * cfg_load reads through the same alias for consistency. */
+#define CFG_PAGE_ADDR 0x0803F000u
+#define CFG_MAGIC     0x31474643u   /* "CFG1" LE */
+struct cfg_record { uint32_t magic; uint8_t verify;
+                    uint8_t spi_speed; uint8_t drive_low;
+                    uint8_t learned_cap;
+                    uint32_t offset; uint32_t check; };
+static uint32_t cfg_checksum(const struct cfg_record *r){
+    return r->magic ^ r->offset ^ ((uint32_t)r->verify << 8) ^
+           ((uint32_t)r->spi_speed << 16) ^
+           ((uint32_t)r->drive_low << 24) ^
+           ((uint32_t)r->learned_cap << 4) ^ 0xA5A5A5A5u;
+}
+/* Pre-v3.16 records have reserved=0xFFFF where drive_low/
+ * learned_cap now sit and a checksum without those fields;
+ * accept them with new-field defaults instead of wiping
+ * the user's verify/spi_speed/offset on upgrade. */
+static uint32_t cfg_checksum_legacy(const struct cfg_record *r){
+    return r->magic ^ r->offset ^ ((uint32_t)r->verify << 8) ^
+           ((uint32_t)r->spi_speed << 16) ^ 0xA5A5A5A5u;
+}
+static int cfg_speed_valid(uint8_t v){
+    return v == 0 || v == 6 || v == 12 || v == 24 || v == 48;
+}
+static void cfg_load(struct msc_config *cfg){
+    const struct cfg_record *r =
+        (const struct cfg_record *)CFG_PAGE_ADDR;
+    cfg->verify = 1; cfg->spi_speed = 0; cfg->drive_low = 1;
+    cfg->learned_cap = 0; cfg->offset = 0;
+    if (r->magic == CFG_MAGIC && r->verify <= 1 &&
+        cfg_speed_valid(r->spi_speed) && !(r->offset & 4095u) &&
+        r->check == cfg_checksum(r) &&
+        r->drive_low <= 1 && cfg_speed_valid(r->learned_cap)) {
+        cfg->verify = r->verify;
+        cfg->spi_speed = r->spi_speed;
+        cfg->drive_low = r->drive_low;
+        cfg->learned_cap = r->learned_cap;
+        cfg->offset = r->offset;
+    } else if (r->magic == CFG_MAGIC && r->verify <= 1 &&
+               cfg_speed_valid(r->spi_speed) &&
+               !(r->offset & 4095u) &&
+               r->drive_low == 0xFF && r->learned_cap == 0xFF &&
+               r->check == cfg_checksum_legacy(r)) {
+        cfg->verify = r->verify;
+        cfg->spi_speed = r->spi_speed;
+        cfg->offset = r->offset;
+    }
+}
+static int flash_fpec_wait(void){
+    uint32_t guard = 2000000u;
+    while ((FLASH->STATR & FLASH_STATR_BSY) && --guard) { }
+    return guard != 0;
+}
+/* Returns 1 ok, or a negative reason code (logged by
+ * msc.c): -1 unlock failed (LOCK still set), -2 erase
+ * timeout, -3 erase WRPRTERR, -4 program timeout,
+ * -5 program WRPRTERR, -6 readback mismatch. */
+int cfg_persist(const struct msc_config *cfg){
+    struct cfg_record rec;
+    const uint16_t *src;
+    volatile uint16_t *dst;
+    uint32_t i;
+    int err = 0;
+    rec.magic = CFG_MAGIC;
+    rec.verify = cfg->verify;
+    rec.spi_speed = cfg->spi_speed;
+    rec.drive_low = cfg->drive_low;
+    rec.learned_cap = cfg->learned_cap;
+    rec.offset = cfg->offset;
+    rec.check = cfg_checksum(&rec);
+    if (!memcmp((const void *)CFG_PAGE_ADDR, &rec, sizeof(rec)))
+        return 1;   /* unchanged: no erase (wear) */
+    __disable_irq();
+    FLASH->KEYR = FLASH_KEYR_KEY1;
+    FLASH->KEYR = FLASH_KEYR_KEY2;
+    if (FLASH->CTLR & FLASH_CTLR_LOCK) err = -1;
+    if (!err && !flash_fpec_wait()) err = -2;
+    /* Clear stale EOP/WRPRTERR (write-1-to-clear) so an
+     * error from an earlier attempt cannot fail this one
+     * or mask a real error below. */
+    FLASH->STATR = FLASH_STATR_EOP | FLASH_STATR_WRPRTERR;
+    if (!err) {   /* erase 4KB sector */
+        FLASH->CTLR |= FLASH_CTLR_PER;
+        FLASH->ADDR = CFG_PAGE_ADDR;
+        FLASH->CTLR |= FLASH_CTLR_STRT;
+        if (!flash_fpec_wait()) err = -2;
+        else if (FLASH->STATR & FLASH_STATR_WRPRTERR) err = -3;
+        FLASH->CTLR &= ~FLASH_CTLR_PER;
+        FLASH->STATR = FLASH_STATR_EOP | FLASH_STATR_WRPRTERR;
+    }
+    if (!err) {   /* program halfwords */
+        FLASH->CTLR |= FLASH_CTLR_PG;
+        src = (const uint16_t *)&rec;
+        dst = (volatile uint16_t *)CFG_PAGE_ADDR;
+        for (i = 0; i < sizeof(rec) / 2; i++) {
+            dst[i] = src[i];
+            if (!flash_fpec_wait()) { err = -4; break; }
+            if (FLASH->STATR & FLASH_STATR_WRPRTERR) {
+                err = -5; break;
+            }
+            FLASH->STATR = FLASH_STATR_EOP;
+        }
+        FLASH->CTLR &= ~FLASH_CTLR_PG;
+    }
+    FLASH->CTLR |= FLASH_CTLR_LOCK;
+    __enable_irq();
+    if (!err && memcmp((const void *)CFG_PAGE_ADDR, &rec,
+                       sizeof(rec)))
+        err = -6;
+    return err ? err : 1;
+}
+
+void cfg_apply_drive(uint8_t drive_low){
+    spi_drive_low = drive_low;
+    spi1_init();   /* re-apply GPIO slew; CS idles high */
+    cdc_puts("[SPI] drive=");
+    cdc_puts(drive_low ? "low (10MHz slew)" : "high (50MHz slew)");
+    cdc_puts("\r\n");
+}
+void cfg_apply_spi_speed(uint8_t cap_mhz){
+    spi_negotiate_boot(cap_mhz);
+    flash_fast_read = (boot_jedec_id[0] == 0xC2);
+    cdc_puts("[SPI] "); cdc_puts(spi_mode_str);
+    cdc_puts(" (config cap applied)\r\n");
 }
 
 static const char banner[] =
-    "\r\nCH32V307 CDC+MSC v2.1 ready (streaming programmer). "
-    "Drive=FLASH PROG, drag Flash.rom/Flash.bin, eject to verify. "
-    "i=JEDEC, r=read 16B, m=status, f=finalize, t/T=test, ?=help.\r\n";
-static const char prompt[] = "ready: i/r/m/f/t/? >\r\n";
+    "\r\nCH32V307 v3.17 SPEED single-cable: CDC + MSC drive "
+    "both on this HS port. Drag Flash.rom/Flash.bin "
+    "to FLASH PROG, eject to verify. "
+    "i=JEDEC, r=read 16B, m=status, f=finalize, c=config, "
+    "C=reset config, t/T=test, ?=help.\r\n";
+static const char prompt[] = "ready: i/r/m/f/c/t/? >\r\n";
 static const char help[] =
     "i=JEDEC ID+status, r=read 16B @0 (READ4B), m=MSC status, "
     "t=arm test (warn), T=run erase+write+verify @0x3FFF000, "
-    "f=finalize+CRC verify, other keys echo. Drag Flash.rom "
+    "f=finalize+CRC verify, c=show CONFIG.INI settings, "
+    "C=reset config defaults, other keys echo. Drag Flash.rom "
     "to stream-program, eject to verify.\r\n";
 
 int main(void){
     uint32_t tick = 0, prompt_ms = 0;
     uint8_t blue = 0, red = 0, banner_sent = 0, seen_rx = 0;
     SystemCoreClockUpdate();
+    systick_init();
     led_init();
     spi1_init();
     {
@@ -359,33 +1178,50 @@ int main(void){
         uint8_t id[3];
         uint32_t capacity;
         int fallback = 0;
-        Delay_Ms(10);
-        flash_cs(1);
-        spi1_xfer(0x9F);
-        id[0] = spi1_xfer(0xFF);
-        id[1] = spi1_xfer(0xFF);
-        id[2] = spi1_xfer(0xFF);
-        flash_cs(0);
-        if ((id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF) ||
-            (id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00) ||
-            id[2] < 0x16) { /* <4MB: FAT16 cluster count too low */
-            capacity = 64u * 1024u * 1024u;
-            fallback = 1;
-        } else if (id[2] > 0x1D) {
-            capacity = 512u * 1024u * 1024u;
-            fallback = 1;
-        } else {
-            capacity = 1u << id[2];
+        struct msc_config boot_cfg;
+        int retry;
+        /* v3.11: give the flash its power-up time (tPUW and
+         * supply ramp through Dupont wiring) before the
+         * first RDID; 10ms proved too short on hardware --
+         * boot negotiation ended FF FF FF while 'i' seconds
+         * later read the ID fine. */
+        Delay_Ms(100);
+        spi_set_speed(3);       /* reset sequence at 6MHz */
+        flash_chip_reset();     /* exit QPI/4B/XIP/DPD modes */
+        cfg_load(&boot_cfg);
+        msc_config_init(&boot_cfg);
+        spi_drive_low = boot_cfg.drive_low;
+        spi1_init();
+        /* v3.3: negotiate 48/24/12/6MHz, 8/8 identical and
+         * plausible JEDEC ID required (see spi_negotiate_boot).
+         * id[] for volume sizing is the negotiated boot ID.
+         * v3.11: if no speed was stable, retry the whole
+         * negotiation a few times with settling delays
+         * (chip still powering up / busy from a previous
+         * erase when the MCU reset). Worst case adds well
+         * under a second before USB enumeration. */
+        spi_negotiate_boot(msc_config_effective_cap());
+        for (retry = 0; !boot_id_stable && retry < 3; retry++) {
+            Delay_Ms(100);
+            spi_recover();
+            spi_negotiate_boot(msc_config_effective_cap());
         }
+        memcpy(id, boot_jedec_id, 3);
+        capacity = jedec_capacity_bytes(id, &fallback);
+        if (!boot_id_stable) fallback = 1;
+        flash_fast_read = (id[0] == 0xC2); /* Macronix FASTREAD4B */
         msc_init(capacity, id, fallback);
     }
-    USBFS_RCC_Init();
-    USBFS_Device_Init(ENABLE);
+    /* Single cable: USBHS composite CDC+MSC only.
+     * USBFS port unused (fallback = v2.3 hex on FS port). */
+    USBHS_RCC_Init();
+    USBHS_Device_Init();
     for(;;){
         msc_poll();
         /* RX: blue toggles per packet (diag11 pattern), echo every
          * char, then run command for i/r/? */
-        if (cdc_rx_tail != cdc_rx_head && USBFS_DevConfig) {
+        if (cdc_rx_tail != cdc_rx_head && USBHS_DevConfig) {
+            uint8_t epoch = cdc_rx_epoch;
             uint8_t len = cdc_rx_len[cdc_rx_tail];
             uint8_t i;
             seen_rx = 1;
@@ -411,7 +1247,27 @@ int main(void){
                 }
                 else if (c == 'm' || c == 'M') {
                     test_armed = 0;
+                    cdc_puts(USBHS_DevConfig ?
+                        (USBHS_SpeedHigh ?
+                         "[HS] configured, HIGH speed\r\n" :
+                         "[HS] configured, full speed\r\n") :
+                        "[HS] not configured\r\n");
+                    /* v3.11: live re-read first so [SPI] and
+                     * [MSC] JEDEC lines never show a stale
+                     * boot-time FF after the chip settled or
+                     * was swapped. */
+                    spi_refresh_jedec_for_status();
+                    cdc_puts("[SPI] "); cdc_puts(spi_mode_str);
+                    cdc_puts("\r\n");
                     msc_print_status();
+                }
+                else if (c == 'c') {
+                    test_armed = 0;
+                    msc_config_print();
+                }
+                else if (c == 'C') {
+                    test_armed = 0;
+                    msc_config_reset();
                 }
                 else if (c == 'f' || c == 'F') {
                     test_armed = 0;
@@ -420,13 +1276,20 @@ int main(void){
                 else if (c == '?') { test_armed = 0; cdc_puts(help); }
                 else test_armed = 0;
             }
-            cdc_rx_tail = (uint8_t)((cdc_rx_tail + 1) &
-                                    (CDC_ECHO_PACKETS - 1));
+            /* v3.6: if a bus reset/SET_CONFIGURATION reset
+             * head/tail to 0 while this entry was being
+             * processed (cdc_send waits, cmd_test), do not
+             * advance tail past the reset state: that would
+             * replay stale ring entries as fresh commands. */
+            if (epoch == cdc_rx_epoch)
+                cdc_rx_tail = (uint8_t)((cdc_rx_tail + 1) &
+                                        (CDC_ECHO_PACKETS - 1));
+            usbhs_cdc_rx_pump(); /* feed held EP4 remainder */
         }
         delay_reg(24000u);            /* ~1ms tick @96MHz */
         if (++tick >= 500) {          /* ~0.5s */
             tick = 0;
-            if (USBFS_DevConfig) {
+            if (USBHS_DevConfig) {
                 if (led_result == 0) {   /* FAIL: red blink */
                     red ^= 1;
                     if (red) GPIO_SetBits(LED_RED_PORT, LED_RED_PIN);
@@ -439,6 +1302,11 @@ int main(void){
                 if (!banner_sent) {
                     /* Chunked via cdc_puts, no DTR dependency */
                     cdc_puts(banner);
+                    cdc_puts("[SPI] ");
+                    cdc_puts(spi_mode_str);
+                    cdc_puts(flash_fast_read ?
+                        ", FASTREAD4B on\r\n" :
+                        ", READ4B (non-Macronix)\r\n");
                     banner_sent = 1;
                 }
                 if (cdc_rx_tail == cdc_rx_head && blue == 0) {
@@ -457,7 +1325,7 @@ int main(void){
             }
         }
         /* Prompt every ~5s until first RX */
-        if (USBFS_DevConfig && banner_sent && !seen_rx) {
+        if (USBHS_DevConfig && banner_sent && !seen_rx) {
             if (++prompt_ms >= 5000) {
                 prompt_ms = 0;
                 cdc_puts(prompt);
